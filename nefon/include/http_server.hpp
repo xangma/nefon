@@ -14,7 +14,7 @@ struct ServerConfig {
     std::string host = "127.0.0.1";
     int port = 8902;
     std::string model_id = "qwen4-35b-a3b-heretic-exl3-4bpw";
-    int default_max_tokens = 4096;
+    int default_max_tokens = 8192;
     int cap_max_tokens = 32768;
     int max_context_override = 0; // 0 = use engine_.total_context_capacity()
 };
@@ -23,12 +23,17 @@ struct ServerConfig {
 // Exposes:
 //   GET  /health
 //   GET  /v1/models
-//   POST /v1/chat/completions  (streaming SSE & non-streaming, reasoning_content, tool_calls, timings)
+//   POST /v1/chat/completions  (streaming SSE & non-streaming, reasoning_content, tool_calls, tool_choice, response_format, timings)
+//   POST /v1/completions       (streaming SSE & non-streaming)
 class OpenAiHttpServer {
 public:
     OpenAiHttpServer(HyperFoldEngine& engine,
                      const Qwen4Tokenizer& tokenizer,
                      const ServerConfig& cfg);
+    ~OpenAiHttpServer();
+
+    OpenAiHttpServer(const OpenAiHttpServer&) = delete;
+    OpenAiHttpServer& operator=(const OpenAiHttpServer&) = delete;
 
     // Blocking listen loop (handles SIGINT/SIGTERM cleanly).
     void run();
@@ -51,6 +56,7 @@ private:
     std::atomic<uint64_t> err_count_{0};
     std::atomic<bool> busy_{false};
     void* svr_ptr_ = nullptr;
+    void* llg_tok_ = nullptr;
 };
 
 } // namespace hf

@@ -1,4 +1,5 @@
 #include "http_server.hpp"
+#include "cpd_compat.hpp"
 #define CPPHTTPLIB_TCP_NODELAY true
 #include "httplib.h"
 #include "json.hpp"
@@ -31,6 +32,13 @@ static double uniform01(uint64_t& rng) {
 static std::string make_req_id(uint64_t seq) {
     char buf[64];
     std::snprintf(buf, sizeof(buf), "chatcmpl-hf-%08llx",
+                  static_cast<unsigned long long>(seq ^ static_cast<uint64_t>(std::time(nullptr))));
+    return buf;
+}
+
+static std::string make_cmpl_id(uint64_t seq) {
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "cmpl-hf-%08llx",
                   static_cast<unsigned long long>(seq ^ static_cast<uint64_t>(std::time(nullptr))));
     return buf;
 }
@@ -428,7 +436,26 @@ struct AdaptiveSpecController {
 OpenAiHttpServer::OpenAiHttpServer(HyperFoldEngine& engine,
                                    const Qwen4Tokenizer& tokenizer,
                                    const ServerConfig& cfg)
-    : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg) {}
+    : engine_(engine), tok_(tokenizer), chat_(tokenizer), cfg_(cfg) {
+#ifdef NEFON_HAVE_LLGUIDANCE
+    std::string llg_err;
+    auto llg_ptr = create_llg_tokenizer(tok_, llg_err);
+    if (!llg_ptr) {
+        throw std::runtime_error("Failed to initialize llguidance tokenizer: " + llg_err);
+    }
+    llg_tok_ = llg_ptr.release();
+    std::fprintf(stderr, "[Server] llguidance structured-output grammar engine enabled (%s)\n", llg_get_version());
+#endif
+}
+
+OpenAiHttpServer::~OpenAiHttpServer() {
+#ifdef NEFON_HAVE_LLGUIDANCE
+    if (llg_tok_) {
+        llg_free_tokenizer(static_cast<LlgTokenizer*>(llg_tok_));
+        llg_tok_ = nullptr;
+    }
+#endif
+}
 
 int64_t OpenAiHttpServer::sample_token_from_logits(
     const std::vector<float>& logits,
@@ -549,7 +576,8 @@ void OpenAiHttpServer::run() {
             {"photon_vram_mib", engine_.vram_photon_mib()},
             {"tier2_kv_enabled", engine_.has_tier2_kv()},
             {"total_context_capacity", engine_.total_context_capacity()},
-            {"prefix_ring_enabled", engine_.prefix_ring().enabled()}
+            {"prefix_ring_enabled", engine_.prefix_ring().enabled()},
+            {"llguidance_enabled", llg_tok_ != nullptr}
         };
         res.set_content(j.dump(), "application/json");
     });
@@ -608,6 +636,10 @@ void OpenAiHttpServer::run() {
             }
         }
 
+        const std::string resp_model = (body.contains("model") && body["model"].is_string() && !body["model"].get<std::string>().empty())
+            ? body["model"].get<std::string>()
+            : cfg_.model_id;
+
         ChatEncodeOptions copts;
         copts.add_generation_prompt = true;
         const nlohmann::json* ctk = (body.contains("chat_template_kwargs") && body["chat_template_kwargs"].is_object())
@@ -617,11 +649,6 @@ void OpenAiHttpServer::run() {
         } else if (ctk && ctk->contains("enable_thinking") && (*ctk)["enable_thinking"].is_boolean()) {
             copts.enable_thinking = (*ctk)["enable_thinking"].get<bool>();
         }
-        if (body.contains("reasoning_effort") && body["reasoning_effort"].is_string()) {
-            copts.reasoning_effort = body["reasoning_effort"].get<std::string>();
-        } else if (ctk && ctk->contains("reasoning_effort") && (*ctk)["reasoning_effort"].is_string()) {
-            copts.reasoning_effort = (*ctk)["reasoning_effort"].get<std::string>();
-        }
         if (body.contains("preserve_thinking") && body["preserve_thinking"].is_boolean()) {
             copts.preserve_thinking = body["preserve_thinking"].get<bool>();
         } else if (ctk && ctk->contains("preserve_thinking") && (*ctk)["preserve_thinking"].is_boolean()) {
@@ -629,16 +656,41 @@ void OpenAiHttpServer::run() {
         }
         nlohmann::json tools = (body.contains("tools") && body["tools"].is_array()) ? body["tools"] : nlohmann::json::array();
 
+        ToolChoiceSpec tc_spec;
+        ResponseFormatSpec rf_spec;
         std::vector<int64_t> prompt_ids;
+        std::vector<int64_t> forced_prefix_ids;
         bool start_in_think = true;
+#ifdef NEFON_HAVE_LLGUIDANCE
+        std::shared_ptr<LlgMatcher> matcher;
+#endif
         try {
+            copts.reasoning_effort = extract_reasoning_effort(body, ctk);
+            tc_spec = parse_tool_choice(body, tools);
+            rf_spec = parse_response_format(body);
             std::string eff = Qwen4ChatEncoder::normalize_thinking_controls(copts.enable_thinking, copts.reasoning_effort);
             start_in_think = (eff != "off");
-            prompt_ids = chat_.render_tokens(body["messages"], tools, copts);
+            const nlohmann::json prompt_tools = tc_spec.include_tools_in_prompt ? tools : nlohmann::json::array();
+            prompt_ids = chat_.render_tokens(body["messages"], prompt_tools, copts);
+            forced_prefix_ids = tokenize_forced_tool_prefix(tok_, tc_spec);
+            if (!start_in_think && !forced_prefix_ids.empty()) {
+                prompt_ids.insert(prompt_ids.end(), forced_prefix_ids.begin(), forced_prefix_ids.end());
+            }
+            if (rf_spec.mode != ResponseFormatMode::Text && forced_prefix_ids.empty()) {
+#ifdef NEFON_HAVE_LLGUIDANCE
+                std::string llg_err;
+                matcher = create_llg_matcher(static_cast<const LlgTokenizer*>(llg_tok_), rf_spec, llg_err);
+                if (!matcher) {
+                    throw std::runtime_error("Invalid response_format grammar: " + llg_err);
+                }
+#else
+                throw std::runtime_error("Structured output response_format requires llguidance support");
+#endif
+            }
         } catch (const std::exception& e) {
             ++err_count_;
             res.status = 400;
-            res.set_content(nlohmann::json{{"error", {{"message", e.what()}}}}.dump(), "application/json");
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
             return;
         }
 
@@ -682,8 +734,21 @@ void OpenAiHttpServer::run() {
                 ThinkSplit splitter(start_in_think);
                 Utf8StreamDecoder utf8;
                 std::string acc_reasoning, acc_content, acc_raw;
+                if (!start_in_think && !tc_spec.forced_prefix_text.empty()) {
+                    acc_content = tc_spec.forced_prefix_text;
+                }
                 std::string finish_reason = "length";
                 int out_tokens = 0;
+                int reasoning_tokens = 0;
+                bool in_think_tok = start_in_think;
+                bool need_force_prefix = start_in_think && !forced_prefix_ids.empty();
+#ifdef NEFON_HAVE_LLGUIDANCE
+                const bool has_grammar = (matcher != nullptr);
+                bool grammar_active = has_grammar && !start_in_think;
+#else
+                const bool has_grammar = false;
+                bool grammar_active = false;
+#endif
 
                 SamplingParams sp{};
                 sp.temperature = temperature;
@@ -691,11 +756,42 @@ void OpenAiHttpServer::run() {
                 sp.top_k = top_k;
                 sp.seed = seed;
 
+                auto sample_next = [&](uint64_t step, bool& grammar_stopped) -> int64_t {
+                    grammar_stopped = false;
+#ifdef NEFON_HAVE_LLGUIDANCE
+                    if (matcher && grammar_active) {
+                        if (llg_matcher_is_stopped(matcher.get())) {
+                            grammar_stopped = true;
+                            return tok_.im_end_id();
+                        }
+                        if (llg_matcher_compute_mask(matcher.get()) != 0) {
+                            const char* err = llg_matcher_get_error(matcher.get());
+                            throw std::runtime_error(std::string("llguidance compute_mask failed: ") + (err ? err : "unknown"));
+                        }
+                        if (llg_matcher_is_stopped(matcher.get())) {
+                            grammar_stopped = true;
+                            return tok_.im_end_id();
+                        }
+                        const uint32_t* mask = llg_matcher_get_mask(matcher.get());
+                        const size_t mask_bytes = llg_matcher_get_mask_byte_size(matcher.get());
+                        return engine_.sample_token_masked_gpu(mask, mask_bytes / sizeof(uint32_t), sp, step);
+                    }
+#endif
+                    return engine_.sample_token_gpu(sp, step);
+                };
+
                 auto emit_token = [&](int64_t tok_id) -> bool {
                     ++out_tokens;
                     if (tok_.is_stop_token(tok_id)) {
                         finish_reason = "stop";
                         return false;
+                    }
+                    if (in_think_tok) {
+                        if (tok_id == tok_.think_close_id()) {
+                            in_think_tok = false;
+                        } else {
+                            ++reasoning_tokens;
+                        }
                     }
                     std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                     acc_raw += piece;
@@ -708,14 +804,52 @@ void OpenAiHttpServer::run() {
                         finish_reason = "stop";
                         return false;
                     }
+#ifdef NEFON_HAVE_LLGUIDANCE
+                    if (matcher) {
+                        if (grammar_active) {
+                            if (llg_matcher_consume_token(matcher.get(), static_cast<uint32_t>(tok_id)) != 0) {
+                                const char* err = llg_matcher_get_error(matcher.get());
+                                throw std::runtime_error(std::string("llguidance consume_token failed: ") + (err ? err : "unknown"));
+                            }
+                            if (llg_matcher_is_stopped(matcher.get())) {
+                                finish_reason = "stop";
+                                return false;
+                            }
+                        } else if (tok_id == tok_.think_close_id()) {
+                            grammar_active = true;
+                        }
+                    }
+#endif
                     return out_tokens < max_tokens;
                 };
 
-                int64_t first_id = engine_.sample_token_gpu(sp, 0);
+                uint64_t step_ctr = 0;
+                bool gstop = false;
+                int64_t first_id = sample_next(step_ctr++, gstop);
                 auto t_prefill = std::chrono::steady_clock::now();
-                bool cont = emit_token(first_id);
-                uint64_t step_ctr = 1;
+                bool cont = gstop ? (finish_reason = "stop", false) : emit_token(first_id);
                 int64_t pending = first_id;
+
+                auto maybe_inject_forced_prefix = [&]() {
+                    if (!cont || !need_force_prefix || pending != tok_.think_close_id()) return;
+                    const int batch_len = 1 + static_cast<int>(forced_prefix_ids.size());
+                    if (engine_.seq_len() + batch_len > max_ctx) {
+                        finish_reason = "length";
+                        cont = false;
+                        return;
+                    }
+                    std::vector<int64_t> batch;
+                    batch.reserve(static_cast<size_t>(batch_len));
+                    batch.push_back(pending);
+                    batch.insert(batch.end(), forced_prefix_ids.begin(), forced_prefix_ids.end());
+                    engine_.forward_tokens(batch.data(), static_cast<int>(batch.size()), true);
+                    acc_content += tc_spec.forced_prefix_text;
+                    need_force_prefix = false;
+                    bool gs = false;
+                    pending = sample_next(step_ctr++, gs);
+                    cont = gs ? (finish_reason = "stop", false) : emit_token(pending);
+                };
+                maybe_inject_forced_prefix();
 
                 // Self-tuning DFly2 adaptive controller: active across ALL temperatures (Prose, Vietnamese,
                 // <think> reasoning, Coding, JSON) with dynamic K ladder (5 <-> 3 <-> 2 <-> M=1 CUDA Graph)!
@@ -727,7 +861,8 @@ void OpenAiHttpServer::run() {
                         break;
                     }
                     auto ts0 = std::chrono::steady_clock::now();
-                    const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
+                    const bool spec_blocked = has_grammar || need_force_prefix;
+                    const bool can_spec = !spec_blocked && spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
                     if (can_spec) {
                         const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
                         auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
@@ -739,10 +874,12 @@ void OpenAiHttpServer::run() {
                         spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms);
                     } else {
                         engine_.forward_tokens(&pending, 1, true);
-                        pending = engine_.sample_token_gpu(sp, step_ctr++);
+                        bool gs = false;
+                        pending = sample_next(step_ctr++, gs);
                         double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-                        cont = emit_token(pending);
-                        spec.observe_m1(step_ms);
+                        cont = gs ? (finish_reason = "stop", false) : emit_token(pending);
+                        if (!spec_blocked) spec.observe_m1(step_ms);
+                        maybe_inject_forced_prefix();
                     }
                 }
 
@@ -763,9 +900,13 @@ void OpenAiHttpServer::run() {
                 double dec_tps    = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
 
                 std::string clean_content;
-                nlohmann::json tool_calls;
-                Qwen4ChatEncoder::parse_tool_calls(acc_content, clean_content, tool_calls, tools, call_prefix);
-                if (!tool_calls.empty()) finish_reason = "tool_calls";
+                nlohmann::json tool_calls = nlohmann::json::array();
+                if (tc_spec.parse_tool_calls) {
+                    Qwen4ChatEncoder::parse_tool_calls(acc_content, clean_content, tool_calls, tools, call_prefix);
+                    if (!tool_calls.empty()) finish_reason = "tool_calls";
+                } else {
+                    clean_content = acc_content;
+                }
 
                 nlohmann::json msg = {{"role", "assistant"}, {"content", clean_content}};
                 if (!acc_reasoning.empty()) msg["reasoning_content"] = acc_reasoning;
@@ -775,7 +916,7 @@ void OpenAiHttpServer::run() {
                     {"id", req_id},
                     {"object", "chat.completion"},
                     {"created", created},
-                    {"model", cfg_.model_id},
+                    {"model", resp_model},
                     {"choices", {{
                         {"index", 0},
                         {"message", msg},
@@ -784,7 +925,9 @@ void OpenAiHttpServer::run() {
                     {"usage", {
                         {"prompt_tokens", prompt_ids.size()},
                         {"completion_tokens", out_tokens},
-                        {"total_tokens", prompt_ids.size() + out_tokens}
+                        {"total_tokens", prompt_ids.size() + out_tokens},
+                        {"prompt_tokens_details", {{"cached_tokens", restored}}},
+                        {"completion_tokens_details", {{"reasoning_tokens", reasoning_tokens}}}
                     }},
                     {"timings", {
                         {"prompt_ms", prefill_ms},
@@ -817,6 +960,7 @@ void OpenAiHttpServer::run() {
         auto sp_prompt = std::make_shared<std::vector<int64_t>>(std::move(prompt_ids));
         auto sp_tools  = std::make_shared<nlohmann::json>(std::move(tools));
         auto sp_stops  = std::make_shared<std::vector<std::string>>(std::move(stops));
+        auto sp_forced_ids = std::make_shared<std::vector<int64_t>>(std::move(forced_prefix_ids));
         res.set_chunked_content_provider("text/event-stream",
             [=, this](size_t, httplib::DataSink& sink) {
                 std::lock_guard<std::mutex> lk(gen_mtx_);
@@ -825,6 +969,7 @@ void OpenAiHttpServer::run() {
                     const auto& pids = *sp_prompt;
                     const auto& tdefs = *sp_tools;
                     const auto& stop_list = *sp_stops;
+                    const auto& fids = *sp_forced_ids;
 
                     std::string sse_buf;
                     sse_buf.reserve(4096);
@@ -854,11 +999,21 @@ void OpenAiHttpServer::run() {
                     std::string finish_reason = "length";
                     std::string acc_content_stop;
                     int out_tokens = 0;
+                    int reasoning_tokens = 0;
+                    bool in_think_tok = start_in_think;
+                    bool need_force_prefix = start_in_think && !fids.empty();
+#ifdef NEFON_HAVE_LLGUIDANCE
+                    const bool has_grammar = (matcher != nullptr);
+                    bool grammar_active = has_grammar && !start_in_think;
+#else
+                    const bool has_grammar = false;
+                    bool grammar_active = false;
+#endif
 
                     // Initial role delta
                     queue_sse({
                         {"id", req_id}, {"object", "chat.completion.chunk"},
-                        {"created", created}, {"model", cfg_.model_id},
+                        {"created", created}, {"model", resp_model},
                         {"choices", {{{"index", 0}, {"delta", {{"role", "assistant"}}}, {"finish_reason", nullptr}}}}
                     });
 
@@ -866,23 +1021,51 @@ void OpenAiHttpServer::run() {
                         if (txt.empty()) return;
                         queue_sse({
                             {"id", req_id}, {"object", "chat.completion.chunk"},
-                            {"created", created}, {"model", cfg_.model_id},
+                            {"created", created}, {"model", resp_model},
                             {"choices", {{{"index", 0}, {"delta", {{"content", txt}}}, {"finish_reason", nullptr}}}}
                         });
                     };
                     auto emit_tool_delta = [&](const nlohmann::json& tc) {
                         queue_sse({
                             {"id", req_id}, {"object", "chat.completion.chunk"},
-                            {"created", created}, {"model", cfg_.model_id},
+                            {"created", created}, {"model", resp_model},
                             {"choices", {{{"index", 0}, {"delta", {{"tool_calls", nlohmann::json::array({tc})}}}, {"finish_reason", nullptr}}}}
                         });
                     };
+
+                    if (!start_in_think && !tc_spec.forced_prefix_text.empty() && tc_spec.parse_tool_calls) {
+                        tc_parser.feed(tc_spec.forced_prefix_text, emit_content_delta, emit_tool_delta);
+                    }
 
                     SamplingParams sp{};
                     sp.temperature = temperature;
                     sp.top_p = top_p;
                     sp.top_k = top_k;
                     sp.seed = seed;
+
+                    auto sample_next = [&](uint64_t step, bool& grammar_stopped) -> int64_t {
+                        grammar_stopped = false;
+#ifdef NEFON_HAVE_LLGUIDANCE
+                        if (matcher && grammar_active) {
+                            if (llg_matcher_is_stopped(matcher.get())) {
+                                grammar_stopped = true;
+                                return tok_.im_end_id();
+                            }
+                            if (llg_matcher_compute_mask(matcher.get()) != 0) {
+                                const char* err = llg_matcher_get_error(matcher.get());
+                                throw std::runtime_error(std::string("llguidance compute_mask failed: ") + (err ? err : "unknown"));
+                            }
+                            if (llg_matcher_is_stopped(matcher.get())) {
+                                grammar_stopped = true;
+                                return tok_.im_end_id();
+                            }
+                            const uint32_t* mask = llg_matcher_get_mask(matcher.get());
+                            const size_t mask_bytes = llg_matcher_get_mask_byte_size(matcher.get());
+                            return engine_.sample_token_masked_gpu(mask, mask_bytes / sizeof(uint32_t), sp, step);
+                        }
+#endif
+                        return engine_.sample_token_gpu(sp, step);
+                    };
 
                     auto emit_sse_tok = [&](int64_t tok_id) -> bool {
                         if (!sink.is_writable()) {
@@ -894,13 +1077,20 @@ void OpenAiHttpServer::run() {
                             finish_reason = "stop";
                             return false;
                         }
+                        if (in_think_tok) {
+                            if (tok_id == tok_.think_close_id()) {
+                                in_think_tok = false;
+                            } else {
+                                ++reasoning_tokens;
+                            }
+                        }
                         std::string piece = utf8.push(tok_.decode_one(tok_id, false));
                         if (!piece.empty()) {
                             auto [dr, dc] = splitter.feed(piece);
                             if (!dr.empty()) {
                                 queue_sse({
                                     {"id", req_id}, {"object", "chat.completion.chunk"},
-                                    {"created", created}, {"model", cfg_.model_id},
+                                    {"created", created}, {"model", resp_model},
                                     {"choices", {{{"index", 0}, {"delta", {{"reasoning_content", dr}}}, {"finish_reason", nullptr}}}}
                                 });
                             }
@@ -913,17 +1103,62 @@ void OpenAiHttpServer::run() {
                                         return false;
                                     }
                                 }
-                                tc_parser.feed(dc, emit_content_delta, emit_tool_delta);
+                                if (tc_spec.parse_tool_calls) {
+                                    tc_parser.feed(dc, emit_content_delta, emit_tool_delta);
+                                } else {
+                                    emit_content_delta(dc);
+                                }
                             }
                         }
+#ifdef NEFON_HAVE_LLGUIDANCE
+                        if (matcher) {
+                            if (grammar_active) {
+                                if (llg_matcher_consume_token(matcher.get(), static_cast<uint32_t>(tok_id)) != 0) {
+                                    const char* err = llg_matcher_get_error(matcher.get());
+                                    throw std::runtime_error(std::string("llguidance consume_token failed: ") + (err ? err : "unknown"));
+                                }
+                                if (llg_matcher_is_stopped(matcher.get())) {
+                                    finish_reason = "stop";
+                                    return false;
+                                }
+                            } else if (tok_id == tok_.think_close_id()) {
+                                grammar_active = true;
+                            }
+                        }
+#endif
                         return out_tokens < max_tokens;
                     };
 
-                    int64_t first_id = engine_.sample_token_gpu(sp, 0);
-                    bool cont = emit_sse_tok(first_id);
+                    uint64_t step_ctr = 0;
+                    bool gstop = false;
+                    int64_t first_id = sample_next(step_ctr++, gstop);
+                    bool cont = gstop ? (finish_reason = "stop", false) : emit_sse_tok(first_id);
                     flush_sse();
-                    uint64_t step_ctr = 1;
                     int64_t pending = first_id;
+
+                    auto maybe_inject_forced_prefix_sse = [&]() {
+                        if (!cont || !need_force_prefix || pending != tok_.think_close_id()) return;
+                        const int batch_len = 1 + static_cast<int>(fids.size());
+                        if (engine_.seq_len() + batch_len > max_ctx) {
+                            finish_reason = "length";
+                            cont = false;
+                            return;
+                        }
+                        std::vector<int64_t> batch;
+                        batch.reserve(static_cast<size_t>(batch_len));
+                        batch.push_back(pending);
+                        batch.insert(batch.end(), fids.begin(), fids.end());
+                        engine_.forward_tokens(batch.data(), static_cast<int>(batch.size()), true);
+                        if (tc_spec.parse_tool_calls) {
+                            tc_parser.feed(tc_spec.forced_prefix_text, emit_content_delta, emit_tool_delta);
+                        }
+                        need_force_prefix = false;
+                        bool gs = false;
+                        pending = sample_next(step_ctr++, gs);
+                        cont = gs ? (finish_reason = "stop", false) : emit_sse_tok(pending);
+                        flush_sse();
+                    };
+                    maybe_inject_forced_prefix_sse();
 
                     AdaptiveSpecController spec;
                     spec.init(engine_.has_dfly2(), engine_.dfly2_draft_k(), sp.temperature, static_cast<int>(pids.size()));
@@ -933,7 +1168,8 @@ void OpenAiHttpServer::run() {
                             break;
                         }
                         auto ts0 = std::chrono::steady_clock::now();
-                        const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
+                        const bool spec_blocked = has_grammar || need_force_prefix;
+                        const bool can_spec = !spec_blocked && spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
                         if (can_spec) {
                             const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
                             auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
@@ -946,11 +1182,13 @@ void OpenAiHttpServer::run() {
                             spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms);
                         } else {
                             engine_.forward_tokens(&pending, 1, true);
-                            pending = engine_.sample_token_gpu(sp, step_ctr++);
+                            bool gs = false;
+                            pending = sample_next(step_ctr++, gs);
                             double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-                            cont = emit_sse_tok(pending);
+                            cont = gs ? (finish_reason = "stop", false) : emit_sse_tok(pending);
                             flush_sse();
-                            spec.observe_m1(step_ms);
+                            if (!spec_blocked) spec.observe_m1(step_ms);
+                            maybe_inject_forced_prefix_sse();
                         }
                     }
 
@@ -960,24 +1198,32 @@ void OpenAiHttpServer::run() {
                         if (!dr.empty()) {
                             queue_sse({
                                 {"id", req_id}, {"object", "chat.completion.chunk"},
-                                {"created", created}, {"model", cfg_.model_id},
+                                {"created", created}, {"model", resp_model},
                                 {"choices", {{{"index", 0}, {"delta", {{"reasoning_content", dr}}}, {"finish_reason", nullptr}}}}
                             });
                         }
-                        if (!dc.empty()) tc_parser.feed(dc, emit_content_delta, emit_tool_delta);
+                        if (!dc.empty()) {
+                            if (tc_spec.parse_tool_calls) tc_parser.feed(dc, emit_content_delta, emit_tool_delta);
+                            else emit_content_delta(dc);
+                        }
                     }
                     auto [fr, fc] = splitter.finish();
                     if (!fr.empty()) {
                         queue_sse({
                             {"id", req_id}, {"object", "chat.completion.chunk"},
-                            {"created", created}, {"model", cfg_.model_id},
+                            {"created", created}, {"model", resp_model},
                             {"choices", {{{"index", 0}, {"delta", {{"reasoning_content", fr}}}, {"finish_reason", nullptr}}}}
                         });
                     }
-                    if (!fc.empty()) tc_parser.feed(fc, emit_content_delta, emit_tool_delta);
-                    tc_parser.finish(emit_content_delta, emit_tool_delta);
+                    if (!fc.empty()) {
+                        if (tc_spec.parse_tool_calls) tc_parser.feed(fc, emit_content_delta, emit_tool_delta);
+                        else emit_content_delta(fc);
+                    }
+                    if (tc_spec.parse_tool_calls) {
+                        tc_parser.finish(emit_content_delta, emit_tool_delta);
+                    }
                     flush_sse();
-                    if (tc_parser.emitted_any_tool()) finish_reason = "tool_calls";
+                    if (tc_spec.parse_tool_calls && tc_parser.emitted_any_tool()) finish_reason = "tool_calls";
 
                     auto t_end = std::chrono::steady_clock::now();
                     double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
@@ -986,12 +1232,14 @@ void OpenAiHttpServer::run() {
 
                     write_sse({
                         {"id", req_id}, {"object", "chat.completion.chunk"},
-                        {"created", created}, {"model", cfg_.model_id},
+                        {"created", created}, {"model", resp_model},
                         {"choices", {{{"index", 0}, {"delta", nlohmann::json::object()}, {"finish_reason", finish_reason}}}},
                         {"usage", {
                             {"prompt_tokens", pids.size()},
                             {"completion_tokens", out_tokens},
-                            {"total_tokens", pids.size() + out_tokens}
+                            {"total_tokens", pids.size() + out_tokens},
+                            {"prompt_tokens_details", {{"cached_tokens", restored}}},
+                            {"completion_tokens_details", {{"reasoning_tokens", reasoning_tokens}}}
                         }},
                         {"timings", {
                             {"prompt_ms", prefill_ms},
@@ -1017,6 +1265,322 @@ void OpenAiHttpServer::run() {
                 } catch (const std::exception& e) {
                     ++err_count_;
                     std::fprintf(stderr, "[Req #%llu SSE ERROR] %s\n", static_cast<unsigned long long>(rseq), e.what());
+                    if (sink.is_writable()) {
+                        std::string err_sse = "data: " + nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump() + "\n\ndata: [DONE]\n\n";
+                        sink.write(err_sse.data(), err_sse.size());
+                    }
+                    sink.done();
+                }
+                return false;
+            });
+    });
+
+    // =========================================================================
+    // OpenAI Legacy Text Completions API (POST /v1/completions)
+    // =========================================================================
+    svr.Post("/v1/completions", [&](const httplib::Request& req, httplib::Response& res) {
+        nlohmann::json body;
+        try {
+            body = nlohmann::json::parse(req.body);
+        } catch (const std::exception& e) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+
+        std::string prompt_str;
+        if (body.contains("prompt") && body["prompt"].is_string()) {
+            prompt_str = body["prompt"].get<std::string>();
+        } else if (body.contains("prompt") && body["prompt"].is_array() &&
+                   body["prompt"].size() == 1 && body["prompt"][0].is_string()) {
+            prompt_str = body["prompt"][0].get<std::string>();
+        } else {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", "prompt must be a non-empty string"}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+
+        const bool stream = (body.contains("stream") && body["stream"].is_boolean()) ? body["stream"].get<bool>() : false;
+        const bool echo = (body.contains("echo") && body["echo"].is_boolean()) ? body["echo"].get<bool>() : false;
+        const float temperature = json_float_or(body, "temperature", 0.6f);
+        const float top_p = json_float_or(body, "top_p", 0.95f);
+        const int top_k = json_int_or(body, "top_k", 64);
+        int max_tokens = cfg_.default_max_tokens;
+        if (body.contains("max_tokens") && body["max_tokens"].is_number_integer()) {
+            max_tokens = body["max_tokens"].get<int>();
+        }
+        max_tokens = std::clamp(max_tokens, 1, cfg_.cap_max_tokens);
+        const std::string resp_model = (body.contains("model") && body["model"].is_string() && !body["model"].get<std::string>().empty())
+            ? body["model"].get<std::string>()
+            : cfg_.model_id;
+        uint64_t seed = body.contains("seed") && body["seed"].is_number_integer()
+            ? static_cast<uint64_t>(body["seed"].get<int64_t>())
+            : static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+
+        std::vector<std::string> stops;
+        if (body.contains("stop")) {
+            if (body["stop"].is_string()) stops.push_back(body["stop"].get<std::string>());
+            else if (body["stop"].is_array()) {
+                for (const auto& s : body["stop"]) if (s.is_string()) stops.push_back(s.get<std::string>());
+            }
+        }
+
+        std::vector<int64_t> prompt_ids = tok_.tokenize_segment(prompt_str, true);
+        const int max_ctx = effective_max_ctx();
+        if (prompt_ids.empty()) {
+            ++err_count_;
+            res.status = 400;
+            res.set_content(nlohmann::json{{"error", {{"message", "Prompt tokenized to zero tokens"}, {"type", "invalid_request_error"}}}}.dump(), "application/json");
+            return;
+        }
+        if (static_cast<int>(prompt_ids.size()) >= max_ctx) {
+            ++err_count_;
+            res.status = 400;
+            std::string msg = "This model's maximum context length is " + std::to_string(max_ctx) +
+                              " tokens. However, your prompt resulted in " + std::to_string(prompt_ids.size()) + " tokens.";
+            res.set_content(nlohmann::json{{"error", {
+                {"message", msg},
+                {"type", "invalid_request_error"},
+                {"param", "prompt"},
+                {"code", "context_length_exceeded"}
+            }}}.dump(), "application/json");
+            return;
+        }
+        const int rem_ctx = max_ctx - static_cast<int>(prompt_ids.size());
+        max_tokens = std::min(max_tokens, std::max(1, rem_ctx));
+
+        const uint64_t rseq = ++req_count_;
+        const std::string cmpl_id = make_cmpl_id(rseq);
+        const int64_t created = static_cast<int64_t>(std::time(nullptr));
+
+        if (!stream) {
+            std::lock_guard<std::mutex> lk(gen_mtx_);
+            BusyGuard bg(busy_);
+            try {
+                auto t_start = std::chrono::steady_clock::now();
+                const int restored = engine_.prefill_with_prefix_cache(prompt_ids.data(), static_cast<int>(prompt_ids.size()), true, true);
+
+                Utf8StreamDecoder utf8;
+                std::string acc_text;
+                std::string finish_reason = "length";
+                int out_tokens = 0;
+
+                SamplingParams sp{};
+                sp.temperature = temperature;
+                sp.top_p = top_p;
+                sp.top_k = top_k;
+                sp.seed = seed;
+
+                auto emit_token = [&](int64_t tok_id) -> bool {
+                    ++out_tokens;
+                    if (tok_.is_stop_token(tok_id)) {
+                        finish_reason = "stop";
+                        return false;
+                    }
+                    acc_text += utf8.push(tok_.decode_one(tok_id, false));
+                    size_t cut = std::string::npos;
+                    if (!stops.empty() && has_stop_match(acc_text, stops, cut)) {
+                        acc_text.resize(cut);
+                        finish_reason = "stop";
+                        return false;
+                    }
+                    return out_tokens < max_tokens;
+                };
+
+                int64_t first_id = engine_.sample_token_gpu(sp, 0);
+                auto t_prefill = std::chrono::steady_clock::now();
+                bool cont = emit_token(first_id);
+                uint64_t step_ctr = 1;
+                int64_t pending = first_id;
+
+                AdaptiveSpecController spec;
+                spec.init(engine_.has_dfly2(), engine_.dfly2_draft_k(), sp.temperature, static_cast<int>(prompt_ids.size()));
+                while (cont) {
+                    if (engine_.seq_len() + 1 > max_ctx) { finish_reason = "length"; break; }
+                    auto ts0 = std::chrono::steady_clock::now();
+                    const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
+                    if (can_spec) {
+                        const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
+                        auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
+                        double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                        for (int j = 0; j < r.num_emitted && cont; ++j) cont = emit_token(r.emitted_tokens[j]);
+                        pending = r.emitted_tokens[r.num_emitted - 1];
+                        spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms);
+                    } else {
+                        engine_.forward_tokens(&pending, 1, true);
+                        pending = engine_.sample_token_gpu(sp, step_ctr++);
+                        double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                        cont = emit_token(pending);
+                        spec.observe_m1(step_ms);
+                    }
+                }
+                acc_text += utf8.flush();
+                if (echo) acc_text = prompt_str + acc_text;
+
+                auto t_end = std::chrono::steady_clock::now();
+                double prefill_ms = std::chrono::duration<double, std::milli>(t_prefill - t_start).count();
+                double decode_ms  = std::chrono::duration<double, std::milli>(t_end - t_prefill).count();
+                double dec_tps    = (out_tokens > 1 && decode_ms > 0.0) ? ((out_tokens - 1) * 1000.0 / decode_ms) : 0.0;
+
+                nlohmann::json resp = {
+                    {"id", cmpl_id},
+                    {"object", "text_completion"},
+                    {"created", created},
+                    {"model", resp_model},
+                    {"choices", {{
+                        {"index", 0},
+                        {"text", acc_text},
+                        {"logprobs", nullptr},
+                        {"finish_reason", finish_reason}
+                    }}},
+                    {"usage", {
+                        {"prompt_tokens", prompt_ids.size()},
+                        {"completion_tokens", out_tokens},
+                        {"total_tokens", prompt_ids.size() + out_tokens},
+                        {"prompt_tokens_details", {{"cached_tokens", restored}}}
+                    }},
+                    {"timings", {
+                        {"prompt_ms", prefill_ms},
+                        {"predicted_ms", decode_ms},
+                        {"predicted_per_second", dec_tps},
+                        {"prefix_cached_tokens", restored}
+                    }}
+                };
+                res.set_content(resp.dump(), "application/json");
+            } catch (const std::exception& e) {
+                ++err_count_;
+                res.status = 500;
+                res.set_content(nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump(), "application/json");
+            }
+            return;
+        }
+
+        auto sp_prompt = std::make_shared<std::vector<int64_t>>(std::move(prompt_ids));
+        auto sp_stops  = std::make_shared<std::vector<std::string>>(std::move(stops));
+        res.set_chunked_content_provider("text/event-stream",
+            [=, this](size_t, httplib::DataSink& sink) {
+                std::lock_guard<std::mutex> lk(gen_mtx_);
+                BusyGuard bg(busy_);
+                try {
+                    const auto& pids = *sp_prompt;
+                    const auto& stop_list = *sp_stops;
+
+                    std::string sse_buf;
+                    sse_buf.reserve(4096);
+                    auto queue_sse = [&](const nlohmann::json& chunk) {
+                        sse_buf += "data: ";
+                        sse_buf += chunk.dump();
+                        sse_buf += "\n\n";
+                    };
+                    auto flush_sse = [&]() {
+                        if (!sse_buf.empty() && sink.is_writable()) {
+                            sink.write(sse_buf.data(), sse_buf.size());
+                            sse_buf.clear();
+                        }
+                    };
+
+                    const int restored = engine_.prefill_with_prefix_cache(pids.data(), static_cast<int>(pids.size()), true, true);
+                    Utf8StreamDecoder utf8;
+                    std::string finish_reason = "length";
+                    std::string acc_stop;
+                    int out_tokens = 0;
+
+                    if (echo && !prompt_str.empty()) {
+                        queue_sse({
+                            {"id", cmpl_id}, {"object", "text_completion"},
+                            {"created", created}, {"model", resp_model},
+                            {"choices", {{{"index", 0}, {"text", prompt_str}, {"logprobs", nullptr}, {"finish_reason", nullptr}}}}
+                        });
+                    }
+
+                    SamplingParams sp{};
+                    sp.temperature = temperature;
+                    sp.top_p = top_p;
+                    sp.top_k = top_k;
+                    sp.seed = seed;
+
+                    auto emit_sse_tok = [&](int64_t tok_id) -> bool {
+                        if (!sink.is_writable()) { finish_reason = "stop"; return false; }
+                        ++out_tokens;
+                        if (tok_.is_stop_token(tok_id)) { finish_reason = "stop"; return false; }
+                        std::string piece = utf8.push(tok_.decode_one(tok_id, false));
+                        if (!piece.empty()) {
+                            if (!stop_list.empty()) {
+                                acc_stop += piece;
+                                size_t cut = std::string::npos;
+                                if (has_stop_match(acc_stop, stop_list, cut)) {
+                                    finish_reason = "stop";
+                                    return false;
+                                }
+                            }
+                            queue_sse({
+                                {"id", cmpl_id}, {"object", "text_completion"},
+                                {"created", created}, {"model", resp_model},
+                                {"choices", {{{"index", 0}, {"text", piece}, {"logprobs", nullptr}, {"finish_reason", nullptr}}}}
+                            });
+                        }
+                        return out_tokens < max_tokens;
+                    };
+
+                    int64_t first_id = engine_.sample_token_gpu(sp, 0);
+                    bool cont = emit_sse_tok(first_id);
+                    flush_sse();
+                    uint64_t step_ctr = 1;
+                    int64_t pending = first_id;
+
+                    AdaptiveSpecController spec;
+                    spec.init(engine_.has_dfly2(), engine_.dfly2_draft_k(), sp.temperature, static_cast<int>(pids.size()));
+                    while (cont && sink.is_writable()) {
+                        if (engine_.seq_len() + 1 > max_ctx) { finish_reason = "length"; break; }
+                        auto ts0 = std::chrono::steady_clock::now();
+                        const bool can_spec = spec.use_spec && (engine_.seq_len() + 2 <= max_ctx);
+                        if (can_spec) {
+                            const int k_req = std::min(spec.cur_k, max_ctx - engine_.seq_len() - 1);
+                            auto r = engine_.decode_step_speculative_dfly2(pending, k_req, sp, step_ctr++);
+                            double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                            for (int j = 0; j < r.num_emitted && cont; ++j) cont = emit_sse_tok(r.emitted_tokens[j]);
+                            flush_sse();
+                            pending = r.emitted_tokens[r.num_emitted - 1];
+                            spec.observe_spec(r.num_accepted_drafts, r.num_emitted, step_ms);
+                        } else {
+                            engine_.forward_tokens(&pending, 1, true);
+                            pending = engine_.sample_token_gpu(sp, step_ctr++);
+                            double step_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                            cont = emit_sse_tok(pending);
+                            flush_sse();
+                            spec.observe_m1(step_ms);
+                        }
+                    }
+
+                    std::string rem = utf8.flush();
+                    if (!rem.empty()) {
+                        queue_sse({
+                            {"id", cmpl_id}, {"object", "text_completion"},
+                            {"created", created}, {"model", resp_model},
+                            {"choices", {{{"index", 0}, {"text", rem}, {"logprobs", nullptr}, {"finish_reason", nullptr}}}}
+                        });
+                    }
+                    queue_sse({
+                        {"id", cmpl_id}, {"object", "text_completion"},
+                        {"created", created}, {"model", resp_model},
+                        {"choices", {{{"index", 0}, {"text", ""}, {"logprobs", nullptr}, {"finish_reason", finish_reason}}}},
+                        {"usage", {
+                            {"prompt_tokens", pids.size()},
+                            {"completion_tokens", out_tokens},
+                            {"total_tokens", pids.size() + out_tokens},
+                            {"prompt_tokens_details", {{"cached_tokens", restored}}}
+                        }}
+                    });
+                    flush_sse();
+                    if (sink.is_writable()) {
+                        const std::string done = "data: [DONE]\n\n";
+                        sink.write(done.data(), done.size());
+                    }
+                    sink.done();
+                } catch (const std::exception& e) {
+                    ++err_count_;
                     if (sink.is_writable()) {
                         std::string err_sse = "data: " + nlohmann::json{{"error", {{"message", e.what()}, {"type", "server_error"}}}}.dump() + "\n\ndata: [DONE]\n\n";
                         sink.write(err_sse.data(), err_sse.size());

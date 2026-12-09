@@ -14,8 +14,9 @@ find_package(Threads REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(PCRE2 REQUIRED libpcre2-8)
 
+set(NEFON_CXX_MARCH "native" CACHE STRING "Target x86/CPU -march flag for C++ compilation")
 add_compile_options(
-    "$<$<COMPILE_LANGUAGE:CXX>:-O3;-march=native;-Wall;-Wextra;-Wno-unused-parameter>"
+    "$<$<COMPILE_LANGUAGE:CXX>:-O3;-march=${NEFON_CXX_MARCH};-Wall;-Wextra;-Wno-unused-parameter>"
     "$<$<COMPILE_LANGUAGE:CUDA>:-O3;-lineinfo;--expt-relaxed-constexpr;-Xcompiler=-Wall,-Wno-unused-parameter>"
 )
 
@@ -54,6 +55,9 @@ set_source_files_properties(
     PROPERTIES COMPILE_OPTIONS "--maxrregcount=128"
 )
 
+set(LLGUIDANCE_INCLUDE_DIR "" CACHE PATH "Path to llguidance header directory (llguidance.h)")
+set(LLGUIDANCE_LIB "" CACHE FILEPATH "Path to libllguidance.a static library")
+
 add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
 target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
 target_link_libraries(nefon_core PUBLIC
@@ -63,6 +67,11 @@ target_link_libraries(nefon_core PUBLIC
     ${PCRE2_LIBRARIES}
     Threads::Threads
 )
+if(LLGUIDANCE_INCLUDE_DIR AND LLGUIDANCE_LIB)
+    target_include_directories(nefon_core PUBLIC ${LLGUIDANCE_INCLUDE_DIR})
+    target_compile_definitions(nefon_core PUBLIC NEFON_HAVE_LLGUIDANCE=1)
+    target_link_libraries(nefon_core PUBLIC ${LLGUIDANCE_LIB} dl m)
+endif()
 
 add_executable(nefon-serve csrc/server/main_serve.cpp)
 target_link_libraries(nefon-serve PRIVATE nefon_core)
@@ -86,6 +95,21 @@ if(BUILD_TESTING)
     add_executable(test_tool_call_params tests/test_tool_call_params.cpp)
     target_link_libraries(test_tool_call_params PRIVATE nefon_core)
     add_test(NAME tool_call_params COMMAND test_tool_call_params)
+
+    # CPD OpenAI compatibility: tool_choice, response_format, llguidance, reasoning.effort (CPU-only, no CUDA driver needed).
+    add_executable(test_cpd_compat
+        tests/test_cpd_compat.cpp
+        csrc/tokenizer/qwen4_tokenizer.cpp
+        csrc/tokenizer/qwen4_chat_encoder.cpp
+    )
+    target_include_directories(test_cpd_compat PRIVATE ${NEFON_INCLUDE_DIRS})
+    target_link_libraries(test_cpd_compat PRIVATE ${PCRE2_LIBRARIES} Threads::Threads)
+    if(LLGUIDANCE_INCLUDE_DIR AND LLGUIDANCE_LIB)
+        target_include_directories(test_cpd_compat PRIVATE ${LLGUIDANCE_INCLUDE_DIR})
+        target_compile_definitions(test_cpd_compat PRIVATE NEFON_HAVE_LLGUIDANCE=1)
+        target_link_libraries(test_cpd_compat PRIVATE ${LLGUIDANCE_LIB} dl m)
+    endif()
+    add_test(NAME cpd_compat COMMAND test_cpd_compat)
 
     add_executable(test_prefix_ring_cache tests/test_prefix_ring_cache.cu)
     target_link_libraries(test_prefix_ring_cache PRIVATE nefon_core)

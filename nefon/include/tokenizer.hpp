@@ -39,6 +39,11 @@ public:
     int64_t think_close_id() const { return think_c_id_; } // 248069
     int vocab_size() const { return vocab_size_; }
 
+    const std::vector<std::string>& raw_decoder() const { return decoder_; }
+    bool is_special_token(int64_t id) const {
+        return id >= 0 && id < static_cast<int64_t>(is_special_.size()) && is_special_[static_cast<size_t>(id)];
+    }
+
     bool is_stop_token(int64_t id) const {
         return id == im_end_id_ || id == eot_id_;
     }

@@ -147,6 +147,13 @@ public:
     // Sample a single token on GPU with full-248K temperature / top-p / top-k (Philox-4x32)
     int64_t sample_token_gpu(const SamplingParams& params, uint64_t step_counter);
 
+    // Apply a host-side token bitmask (1 bit per vocab token: 1 = allowed, 0 = -INF) on GPU and sample.
+    int64_t sample_token_masked_gpu(
+        const uint32_t* h_mask,
+        size_t mask_words,
+        const SamplingParams& params,
+        uint64_t step_counter);
+
     // Copy last-token FP32 logits [248320] to host vector (for parity tests / custom sampling)
     void copy_last_logits_to_host(std::vector<float>& out_logits) const;
 
@@ -209,6 +216,7 @@ private:
     float*         d_post_b_      = nullptr;   // [MAX_CHUNK, 4] FP32
     float*         d_logits_        = nullptr; // [8, 248320] FP32
     int64_t*       d_argmax_out_    = nullptr; // [1]
+    uint32_t*      d_grammar_mask_  = nullptr; // [(VOCAB_SIZE + 31) / 32] uint32 bitmask (~30.3 KiB)
     float*         d_prev_streams_  = nullptr; // [1, 4, 2048] FP32 pre-collapse stack for drafter
     float*         d_verify_streams_= nullptr; // [8, 4, 2048] FP32 pre-collapse stacks from verify
     half*          d_last_mixed_    = nullptr; // [1, 2048] FP16 post-mixer hidden for DFly2

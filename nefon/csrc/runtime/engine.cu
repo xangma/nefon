@@ -86,6 +86,22 @@ static void launch_fast_argmax_vocab(
     argmax_vocab_stage2_kernel<<<1, 128, 0, stream>>>(bvals, bids, out_id, NB);
 }
 
+__global__ __launch_bounds__(256)
+void apply_logit_bitmask_kernel(
+    float* __restrict__ logits,
+    const uint32_t* __restrict__ mask,
+    int mask_words,
+    int V
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= V) return;
+    const int word_idx = idx >> 5;
+    const bool allowed = (word_idx < mask_words) && (((mask[word_idx] >> (idx & 31)) & 1u) != 0u);
+    if (!allowed) {
+        logits[idx] = -INFINITY;
+    }
+}
+
 // Offline PHOTON v3 trace helpers (mean collapse H^(2) -> h_bar, Stream-RMS-Preserving C=8 pool, pack 1152, f32->f16)
 __global__ __launch_bounds__(256)
 void trace_collapse_and_meanpool_c8_kernel(
@@ -467,6 +483,7 @@ void HyperFoldEngine::init(const std::string& model_dir, const EngineRuntimeConf
     d_post_b_        = sb.alloc_typed<float>(static_cast<size_t>(MC) * ModelConfig::HC_MULT);
     d_logits_        = sb.alloc_typed<float>(8ULL * ModelConfig::VOCAB_SIZE);
     d_argmax_out_    = sb.alloc_typed<int64_t>(1);
+    d_grammar_mask_  = sb.alloc_typed<uint32_t>((ModelConfig::VOCAB_SIZE + 31) / 32);
     d_prev_streams_  = sb.alloc_typed<float>(ModelConfig::HC_FLAT_DIM);
     d_verify_streams_= sb.alloc_typed<float>(8ULL * ModelConfig::HC_FLAT_DIM);
     d_last_mixed_    = sb.alloc_typed<half>(ModelConfig::HIDDEN_SIZE);
@@ -2558,6 +2575,29 @@ int64_t HyperFoldEngine::sample_token_gpu(const SamplingParams& params, uint64_t
     HF_CUDA_CHECK(cudaMemcpyAsync(&id, d_argmax_out_, sizeof(int64_t), cudaMemcpyDeviceToHost, stream_compute_));
     HF_CUDA_CHECK(cudaStreamSynchronize(stream_compute_));
     return id;
+}
+
+int64_t HyperFoldEngine::sample_token_masked_gpu(
+    const uint32_t* h_mask,
+    size_t mask_words,
+    const SamplingParams& params,
+    uint64_t step_counter
+) {
+    if (!h_mask || mask_words == 0) {
+        return sample_token_gpu(params, step_counter);
+    }
+    const size_t max_words = (static_cast<size_t>(ModelConfig::VOCAB_SIZE) + 31) / 32;
+    const size_t copy_words = std::min(mask_words, max_words);
+    HF_CUDA_CHECK(cudaMemcpyAsync(
+        d_grammar_mask_, h_mask, copy_words * sizeof(uint32_t),
+        cudaMemcpyHostToDevice, stream_compute_));
+    const int threads = 256;
+    const int blocks = (ModelConfig::VOCAB_SIZE + threads - 1) / threads;
+    apply_logit_bitmask_kernel<<<blocks, threads, 0, stream_compute_>>>(
+        d_logits_, d_grammar_mask_, static_cast<int>(copy_words), ModelConfig::VOCAB_SIZE);
+    HF_CUDA_CHECK(cudaPeekAtLastError());
+    last_fwd_computed_argmax_ = false;
+    return sample_token_gpu(params, step_counter);
 }
 
 int64_t HyperFoldEngine::sample_argmax_gpu() {
