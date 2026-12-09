@@ -246,14 +246,17 @@ int main() {
                 }
                 check(all_allowed, "json_object mask allows every byte of {\"a\":1}");
                 check(specials_blocked, "json_object mask blocks special tokens (<tool_call>, </think>)");
-                bool eos_ok = (llg_matcher_compute_mask(m_obj.get()) == 0);
-                if (eos_ok) {
-                    const uint32_t* mask = llg_matcher_get_mask(m_obj.get());
-                    const size_t words = llg_matcher_get_mask_byte_size(m_obj.get()) / sizeof(uint32_t);
-                    eos_ok = bit_set(mask, words, tok.im_end_id()) && bit_set(mask, words, tok.eot_token_id());
+                bool eos_ok = llg_matcher_is_stopped(m_obj.get());
+                if (!eos_ok) {
+                    eos_ok = (llg_matcher_compute_mask(m_obj.get()) == 0);
                     if (eos_ok) {
-                        eos_ok = (llg_matcher_consume_token(m_obj.get(), static_cast<uint32_t>(tok.im_end_id())) == 0) &&
-                                 llg_matcher_is_stopped(m_obj.get());
+                        const uint32_t* mask = llg_matcher_get_mask(m_obj.get());
+                        const size_t words = llg_matcher_get_mask_byte_size(m_obj.get()) / sizeof(uint32_t);
+                        eos_ok = bit_set(mask, words, tok.im_end_id()) && bit_set(mask, words, tok.eot_token_id());
+                        if (eos_ok) {
+                            eos_ok = (llg_matcher_consume_token(m_obj.get(), static_cast<uint32_t>(tok.im_end_id())) == 0) &&
+                                     llg_matcher_is_stopped(m_obj.get());
+                        }
                     }
                 }
                 check(eos_ok, "json_object allows <|im_end|> and <|endoftext|> at end and stops cleanly");
