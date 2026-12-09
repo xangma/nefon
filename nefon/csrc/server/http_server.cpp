@@ -539,7 +539,9 @@ void OpenAiHttpServer::stop() {
 }
 
 void OpenAiHttpServer::run() {
+#ifdef SIGPIPE
     std::signal(SIGPIPE, SIG_IGN);
+#endif
     httplib::Server svr;
     svr_ptr_ = &svr;
     svr.set_read_timeout(600, 0);
