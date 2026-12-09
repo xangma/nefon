@@ -119,7 +119,7 @@ inline ToolChoiceSpec parse_tool_choice(const nlohmann::json& body, const nlohma
                 spec.forced_name = tool_names[0];
                 spec.forced_prefix_ordinary = "<function=" + spec.forced_name + ">\n";
             } else {
-                spec.forced_prefix_ordinary = "<function=";
+                spec.forced_prefix_ordinary = "";
             }
             spec.forced_prefix_text = spec.forced_prefix_special + spec.forced_prefix_ordinary;
             return spec;

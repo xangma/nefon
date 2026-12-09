@@ -107,8 +107,9 @@ int main() {
 
         auto tc_req2 = parse_tool_choice(json{{"tool_choice", "required"}}, two_tools);
         check(tc_req2.mode == ToolChoiceMode::Required &&
-                  tc_req2.forced_prefix_text == "<tool_call>\n<function=",
-              "tool_choice=required with >1 tools forces generic function prefix");
+                  tc_req2.forced_prefix_text == "<tool_call>\n" &&
+                  tc_req2.forced_prefix_ordinary.empty(),
+              "tool_choice=required with >1 tools forces tool_call prefix");
 
         check(throws_runtime_error([&] { parse_tool_choice(json{{"tool_choice", "required"}}, json::array()); }),
               "tool_choice=required with empty tools throws");
