@@ -68,7 +68,9 @@ int main(int argc, char** argv) {
 
         OpenAiHttpServer server(engine, tok, scfg);
         g_server = &server;
+#ifdef SIGPIPE
         std::signal(SIGPIPE, SIG_IGN);
+#endif
         std::signal(SIGINT, on_signal);
         std::signal(SIGTERM, on_signal);
         server.run();

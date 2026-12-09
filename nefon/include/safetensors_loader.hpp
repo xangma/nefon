@@ -52,7 +52,12 @@ public:
 private:
     struct MappedFile {
         std::string path;
+#ifdef _WIN32
+        void* hfile = nullptr;
+        void* hmap = nullptr;
+#else
         int fd = -1;
+#endif
         void* addr = nullptr;
         size_t size = 0;
     };

@@ -11,14 +11,30 @@ set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(PCRE2 REQUIRED libpcre2-8)
+
+set(PCRE2_INCLUDE_DIR "" CACHE PATH "Optional explicit path to PCRE2 include directory")
+set(PCRE2_LIBRARY "" CACHE FILEPATH "Optional explicit path to PCRE2 library")
+option(PCRE2_STATIC "Define PCRE2_STATIC when linking static PCRE2" OFF)
+if(PCRE2_INCLUDE_DIR AND PCRE2_LIBRARY)
+    set(PCRE2_INCLUDE_DIRS "${PCRE2_INCLUDE_DIR}")
+    set(PCRE2_LIBRARIES "${PCRE2_LIBRARY}")
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(PCRE2 REQUIRED libpcre2-8)
+endif()
 
 set(NEFON_CXX_MARCH "native" CACHE STRING "Target x86/CPU -march flag for C++ compilation")
-add_compile_options(
-    "$<$<COMPILE_LANGUAGE:CXX>:-O3;-march=${NEFON_CXX_MARCH};-Wall;-Wextra;-Wno-unused-parameter>"
-    "$<$<COMPILE_LANGUAGE:CUDA>:-O3;-lineinfo;--expt-relaxed-constexpr;-Xcompiler=-Wall,-Wno-unused-parameter>"
-)
+if(MSVC)
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:CXX>:/O2;/EHsc;/bigobj;/utf-8;/DNOMINMAX;/DWIN32_LEAN_AND_MEAN;/D_WIN32_WINNT=0x0A00>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-O3;-lineinfo;--expt-relaxed-constexpr;-Xcompiler=/EHsc,/utf-8,/bigobj,/DNOMINMAX,/DWIN32_LEAN_AND_MEAN,/D_WIN32_WINNT=0x0A00>"
+    )
+else()
+    add_compile_options(
+        "$<$<COMPILE_LANGUAGE:CXX>:-O3;-march=${NEFON_CXX_MARCH};-Wall;-Wextra;-Wno-unused-parameter>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-O3;-lineinfo;--expt-relaxed-constexpr;-Xcompiler=-Wall,-Wno-unused-parameter>"
+    )
+endif()
 
 set(NEFON_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -60,6 +76,9 @@ set(LLGUIDANCE_LIB "" CACHE FILEPATH "Path to libllguidance.a static library")
 
 add_library(nefon_core STATIC ${NEFON_CORE_SOURCES})
 target_include_directories(nefon_core PUBLIC ${NEFON_INCLUDE_DIRS})
+if(PCRE2_STATIC)
+    target_compile_definitions(nefon_core PUBLIC PCRE2_STATIC=1)
+endif()
 target_link_libraries(nefon_core PUBLIC
     CUDA::cudart
     CUDA::cuda_driver
@@ -67,10 +86,17 @@ target_link_libraries(nefon_core PUBLIC
     ${PCRE2_LIBRARIES}
     Threads::Threads
 )
+if(WIN32)
+    target_link_libraries(nefon_core PUBLIC ws2_32)
+endif()
 if(LLGUIDANCE_INCLUDE_DIR AND LLGUIDANCE_LIB)
     target_include_directories(nefon_core PUBLIC ${LLGUIDANCE_INCLUDE_DIR})
     target_compile_definitions(nefon_core PUBLIC NEFON_HAVE_LLGUIDANCE=1)
-    target_link_libraries(nefon_core PUBLIC ${LLGUIDANCE_LIB} dl m)
+    if(WIN32)
+        target_link_libraries(nefon_core PUBLIC ${LLGUIDANCE_LIB} ws2_32 bcrypt userenv ntdll advapi32)
+    else()
+        target_link_libraries(nefon_core PUBLIC ${LLGUIDANCE_LIB} dl m)
+    endif()
 endif()
 
 add_executable(nefon-serve csrc/server/main_serve.cpp)
@@ -103,11 +129,18 @@ if(BUILD_TESTING)
         csrc/tokenizer/qwen4_chat_encoder.cpp
     )
     target_include_directories(test_cpd_compat PRIVATE ${NEFON_INCLUDE_DIRS})
+    if(PCRE2_STATIC)
+        target_compile_definitions(test_cpd_compat PRIVATE PCRE2_STATIC=1)
+    endif()
     target_link_libraries(test_cpd_compat PRIVATE ${PCRE2_LIBRARIES} Threads::Threads)
     if(LLGUIDANCE_INCLUDE_DIR AND LLGUIDANCE_LIB)
         target_include_directories(test_cpd_compat PRIVATE ${LLGUIDANCE_INCLUDE_DIR})
         target_compile_definitions(test_cpd_compat PRIVATE NEFON_HAVE_LLGUIDANCE=1)
-        target_link_libraries(test_cpd_compat PRIVATE ${LLGUIDANCE_LIB} dl m)
+        if(WIN32)
+            target_link_libraries(test_cpd_compat PRIVATE ${LLGUIDANCE_LIB} ws2_32 bcrypt userenv ntdll advapi32)
+        else()
+            target_link_libraries(test_cpd_compat PRIVATE ${LLGUIDANCE_LIB} dl m)
+        endif()
     endif()
     add_test(NAME cpd_compat COMMAND test_cpd_compat)
 

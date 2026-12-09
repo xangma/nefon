@@ -2,10 +2,20 @@
 #include "arena_allocator.cuh"
 #include "hyperfold_config.hpp"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -29,18 +39,54 @@ void SafetensorsLoader::close() {
         h_stage_ = nullptr;
     }
     for (auto& f : files_) {
+#ifdef _WIN32
+        if (f.addr != nullptr) {
+            UnmapViewOfFile(f.addr);
+        }
+        if (f.hmap != nullptr) {
+            CloseHandle(static_cast<HANDLE>(f.hmap));
+        }
+        if (f.hfile != nullptr) {
+            CloseHandle(static_cast<HANDLE>(f.hfile));
+        }
+#else
         if (f.addr != nullptr && f.addr != MAP_FAILED) {
             munmap(f.addr, f.size);
         }
         if (f.fd >= 0) {
             ::close(f.fd);
         }
+#endif
     }
     files_.clear();
     tensors_.clear();
 }
 
 void SafetensorsLoader::add_file(const std::string& path) {
+#ifdef _WIN32
+    HANDLE hfile = CreateFileA(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hfile == INVALID_HANDLE_VALUE) {
+        throw std::runtime_error("SafetensorsLoader: failed to open " + path);
+    }
+    LARGE_INTEGER li_size{};
+    if (!GetFileSizeEx(hfile, &li_size) || li_size.QuadPart < 8) {
+        CloseHandle(hfile);
+        throw std::runtime_error("SafetensorsLoader: invalid file size " + path);
+    }
+    size_t fsize = static_cast<size_t>(li_size.QuadPart);
+    HANDLE hmap = CreateFileMappingA(hfile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (hmap == nullptr) {
+        CloseHandle(hfile);
+        throw std::runtime_error("SafetensorsLoader: CreateFileMappingA failed for " + path);
+    }
+    void* addr = MapViewOfFile(hmap, FILE_MAP_READ, 0, 0, fsize);
+    if (addr == nullptr) {
+        CloseHandle(hmap);
+        CloseHandle(hfile);
+        throw std::runtime_error("SafetensorsLoader: MapViewOfFile failed for " + path);
+    }
+#else
     int fd = ::open(path.c_str(), O_RDONLY);
     if (fd < 0) {
         throw std::runtime_error("SafetensorsLoader: failed to open " + path);
@@ -56,12 +102,19 @@ void SafetensorsLoader::add_file(const std::string& path) {
         ::close(fd);
         throw std::runtime_error("SafetensorsLoader: mmap failed for " + path);
     }
+#endif
 
     uint64_t hdr_len = 0;
     std::memcpy(&hdr_len, addr, sizeof(uint64_t));
     if (8 + hdr_len > fsize) {
+#ifdef _WIN32
+        UnmapViewOfFile(addr);
+        CloseHandle(hmap);
+        CloseHandle(hfile);
+#else
         munmap(addr, fsize);
         ::close(fd);
+#endif
         throw std::runtime_error("SafetensorsLoader: corrupt header length in " + path);
     }
 
@@ -70,7 +123,11 @@ void SafetensorsLoader::add_file(const std::string& path) {
     const size_t data_base = 8 + static_cast<size_t>(hdr_len);
 
     int fidx = static_cast<int>(files_.size());
+#ifdef _WIN32
+    files_.push_back(MappedFile{path, static_cast<void*>(hfile), static_cast<void*>(hmap), addr, fsize});
+#else
     files_.push_back(MappedFile{path, fd, addr, fsize});
+#endif
 
     for (auto it = j.begin(); it != j.end(); ++it) {
         if (it.key() == "__metadata__") continue;

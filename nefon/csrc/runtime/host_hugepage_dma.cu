@@ -1,7 +1,17 @@
 #include "host_hugepage_dma.cuh"
 #include "arena_allocator.cuh"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
@@ -16,6 +26,19 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
                                                bool strict_hugepages, bool register_cuda) {
     HugePageRegion r{};
     size_t aligned = (bytes + HUGEPAGE_2M - 1) & ~(HUGEPAGE_2M - 1);
+#ifdef _WIN32
+    if (strict_hugepages) {
+        throw std::runtime_error(
+            "2MB HugePage mmap is not supported on Windows for " + std::to_string(aligned >> 20) + " MiB");
+    }
+    void* ptr = VirtualAlloc(nullptr, aligned, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (ptr == nullptr) {
+        throw std::runtime_error("VirtualAlloc failed for " + std::to_string(aligned >> 20) + " MiB");
+    }
+    r.ptr = ptr;
+    r.bytes = aligned;
+    r.is_hugetlb = false;
+#else
     void* ptr = mmap(nullptr, aligned, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE, -1, 0);
     if (ptr != MAP_FAILED) {
@@ -37,12 +60,26 @@ HugePageRegion HostHugePageDma::alloc_hugepage(size_t bytes, bool read_only,
         r.bytes = aligned;
         r.is_hugetlb = false;
     }
+#endif
 
     if (register_cuda) {
         unsigned int flags = cudaHostRegisterMapped;
         if (read_only) flags |= cudaHostRegisterReadOnly;
+#ifdef _WIN32
+        cudaError_t err = cudaHostRegister(r.ptr, r.bytes, flags);
+        if (err == cudaSuccess) {
+            r.cuda_registered = true;
+        } else {
+            (void)cudaGetLastError();
+            std::fprintf(stderr,
+                         "[HostDMA] warning: cudaHostRegister failed on Windows for %zu MiB (%s); continuing unpinned\n",
+                         aligned >> 20, cudaGetErrorString(err));
+            r.cuda_registered = false;
+        }
+#else
         HF_CUDA_CHECK(cudaHostRegister(r.ptr, r.bytes, flags));
         r.cuda_registered = true;
+#endif
     }
     return r;
 }
@@ -52,11 +89,15 @@ void HostHugePageDma::free_hugepage(HugePageRegion& r) {
         if (r.cuda_registered) {
             cudaHostUnregister(r.ptr);
         }
+#ifdef _WIN32
+        VirtualFree(r.ptr, 0, MEM_RELEASE);
+#else
         if (r.is_hugetlb) {
             munmap(r.ptr, r.bytes);
         } else {
             free(r.ptr);
         }
+#endif
     }
     r = HugePageRegion{};
 }
@@ -77,13 +118,19 @@ void HostHugePageDma::init(int device_id, int max_batch_tokens, bool strict_huge
     HF_CUDA_CHECK(cudaStreamCreateWithPriority(&stream_dma_, cudaStreamNonBlocking, high_prio));
     HF_CUDA_CHECK(cudaEventCreateWithFlags(&event_dma_ready_, cudaEventDisableTiming));
 
+#ifdef _WIN32
+    // On Windows WDDM, avoid pinning >11 GiB of CPU-copied tables; host->GPU DMA copies via pinned staging buffers.
+    constexpr bool register_cpu_tables = false;
+#else
+    constexpr bool register_cpu_tables = true;
+#endif
     // 1. 10.07 GiB EXL3-4bpw ngram_embedding table (160,003,584 x 66 B = 10,560,236,544 B)
     const size_t ngram_bytes = static_cast<size_t>(ModelConfig::PLE_TOTAL_ROWS) * ModelConfig::PLE_ROW_BYTES;
-    ngram_region_ = alloc_hugepage(ngram_bytes, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
+    ngram_region_ = alloc_hugepage(ngram_bytes, /*read_only=*/false, strict_hugepages, register_cpu_tables);
 
     // 2. 0.95 GiB lossless BF16 embed_tokens (248,320 x 2,048 x 2 B)
     const size_t embed_bytes = static_cast<size_t>(ModelConfig::VOCAB_SIZE) * ModelConfig::HIDDEN_SIZE * sizeof(__nv_bfloat16);
-    embed_region_ = alloc_hugepage(embed_bytes, /*read_only=*/false, strict_hugepages, /*register_cuda=*/true);
+    embed_region_ = alloc_hugepage(embed_bytes, /*read_only=*/false, strict_hugepages, register_cpu_tables);
 
     // 3. Optional Prefix Imprint Ring Cache (default 24 GiB, configurable via --prefix-ring-gib)
     if (alloc_prefix_ring && prefix_ring_gib > 0) {

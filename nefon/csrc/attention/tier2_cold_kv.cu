@@ -1,6 +1,16 @@
 #include "photon_adapter.cuh"
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <sys/mman.h>
+#endif
 #include <cstdio>
 #include <cstring>
 #include <stdexcept>
@@ -73,6 +83,16 @@ void Tier2ColdKvPool::init(int vram_cap_tokens, size_t max_host_bytes, bool stri
     const size_t total_raw = kv_bytes * 2 + sc_bytes * 2 + idx_bytes;
     host_bytes = align_up(total_raw, 2ULL << 20); // 2 MiB HugePage alignment
 
+#ifdef _WIN32
+    if (strict_hugepages) {
+        throw std::runtime_error("Tier2ColdKvPool 2MB HugePage mmap not supported on Windows");
+    }
+    void* ptr = VirtualAlloc(nullptr, host_bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    if (ptr == nullptr) {
+        throw std::runtime_error("Tier2ColdKvPool VirtualAlloc failed");
+    }
+    used_hugetlb = false;
+#else
     void* ptr = mmap(nullptr, host_bytes, PROT_READ | PROT_WRITE,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_POPULATE, -1, 0);
     if (ptr != MAP_FAILED) {
@@ -92,6 +112,7 @@ void Tier2ColdKvPool::init(int vram_cap_tokens, size_t max_host_bytes, bool stri
 #endif
         used_hugetlb = false;
     }
+#endif
 
     host_base = ptr;
     owns_mapping = true;
@@ -118,7 +139,11 @@ void Tier2ColdKvPool::init(int vram_cap_tokens, size_t max_host_bytes, bool stri
 void Tier2ColdKvPool::destroy() {
     if (host_base && owns_mapping) {
         cudaHostUnregister(host_base);
+#ifdef _WIN32
+        VirtualFree(host_base, 0, MEM_RELEASE);
+#else
         munmap(host_base, host_bytes);
+#endif
     }
     host_base = nullptr;
     owns_mapping = false;
