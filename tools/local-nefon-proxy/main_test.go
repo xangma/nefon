@@ -252,3 +252,31 @@ func TestProxyRoutingLifecycleAndSSE(t *testing.T) {
 		t.Fatalf("expected stopCount=2 after /models/unload, got %d", stopCount.Load())
 	}
 }
+
+func TestIsNefonModelOmittedDefault(t *testing.T) {
+	withDefault := &proxyServer{
+		nefonSet: map[string]struct{}{
+			"qwen4":   {},
+			"default": {},
+		},
+	}
+	if !withDefault.isNefonModel("") {
+		t.Fatal("expected omitted model to route to nefon when 'default' alias is configured")
+	}
+	if !withDefault.isNefonModel("  ") {
+		t.Fatal("expected whitespace-only model to route to nefon when 'default' alias is configured")
+	}
+
+	withoutDefault := &proxyServer{
+		nefonSet: map[string]struct{}{
+			"qwen4":         {},
+			"qwen4-35b-a3b": {},
+		},
+	}
+	if withoutDefault.isNefonModel("") {
+		t.Fatal("expected omitted model NOT to route to nefon when 'default' alias is omitted")
+	}
+	if !withoutDefault.isNefonModel("qwen4") {
+		t.Fatal("expected explicit qwen4 model to route to nefon")
+	}
+}

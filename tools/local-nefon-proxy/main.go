@@ -224,7 +224,8 @@ func newProxyServer(cfg config, starter processStarter) (*proxyServer, error) {
 func (s *proxyServer) isNefonModel(model string) bool {
 	model = strings.TrimSpace(model)
 	if model == "" {
-		return true
+		_, ok := s.nefonSet["default"]
+		return ok
 	}
 	_, ok := s.nefonSet[model]
 	return ok
